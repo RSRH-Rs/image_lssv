@@ -10,7 +10,11 @@ from .config_image import get_image_services
 from .utils import get_random_pic, get_path, get_json_data, write_json_data
 from nonebot import MessageSegment
 from PIL import Image, UnidentifiedImageError
+import base64
+from io import BytesIO
 import os
+import tempfile
+from typing import Optional
 from .config import *
 
 
@@ -18,6 +22,85 @@ images_path = get_path("data", "imgs")
 data_path = get_path("data")
 
 PRIV_TIP = f"群主={priv.OWNER} 群管={priv.ADMIN} 群员={priv.NORMAL} bot维护组={priv.SUPERUSER}"
+
+
+def bytes_to_base64_uri(data: bytes) -> str:
+    """将图片二进制内容编码为 OneBot v11 的 base64:// URI。"""
+    if not data:
+        raise ValueError("图片数据不能为空")
+    return f"base64://{base64.b64encode(data).decode('ascii')}"
+
+
+def image_to_jpeg_bytes(image: Image.Image, quality: int = QUALITY) -> bytes:
+    """将 Pillow 图片转换为 RGB JPEG 二进制内容。"""
+    buffer = BytesIO()
+    if image.mode == "RGB":
+        image.save(buffer, format="JPEG", quality=quality)
+        return buffer.getvalue()
+
+    rgb_image = image.convert("RGB")
+    try:
+        rgb_image.save(buffer, format="JPEG", quality=quality)
+    finally:
+        if rgb_image is not image:
+            rgb_image.close()
+    return buffer.getvalue()
+
+
+def _read_cached_image_bytes(file_path: str) -> Optional[bytes]:
+    """读取并校验缓存图片字节；缺失、不可读、为空、非 JPEG 或损坏时返回 None。"""
+    try:
+        with open(file_path, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        hoshino.logger.warning(f"[WARNING] 读取缓存图片失败，将重新生成：{file_path}")
+        return None
+
+    if not data:
+        hoshino.logger.warning(f"[WARNING] 缓存图片为空，将重新生成：{file_path}")
+        return None
+
+    try:
+        with Image.open(BytesIO(data)) as img:
+            if img.format != "JPEG":
+                hoshino.logger.warning(
+                    f"[WARNING] 缓存图片格式异常（{img.format}），将重新生成：{file_path}"
+                )
+                return None
+            img.load()
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
+        hoshino.logger.warning(f"[WARNING] 缓存图片已损坏，将重新生成：{file_path}")
+        return None
+
+    return data
+
+
+def _write_file_atomic(file_path: str, data: bytes) -> None:
+    """确保目录存在并通过同目录临时文件原子替换写入缓存文件。"""
+    target_dir = os.path.dirname(os.path.abspath(file_path))
+    os.makedirs(target_dir, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target_dir,
+            prefix=".tmp_",
+            suffix=".jpg",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+            tmp_file.write(data)
+            tmp_file.flush()
+        os.replace(tmp_path, file_path)
+    except Exception:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 @on_command(
@@ -62,9 +145,11 @@ async def send_image_lssv(session: CommandSession):
     base_w = 850
     based_h = 850 + 155 * len(svs_list)
 
-    previous_services_data = get_json_data(
-        file_path=data_path + "/previous_services_data.json"
-    )
+    previous_services_path = os.path.join(data_path, "previous_services_data.json")
+    cache_image_path = os.path.join(images_path, f"config{group_id}.jpg")
+    bg_image_path = os.path.join(images_path, "bg.png")
+
+    previous_services_data = get_json_data(file_path=previous_services_path)
     previous_services_data = (
         previous_services_data[group_id]
         if (
@@ -75,36 +160,66 @@ async def send_image_lssv(session: CommandSession):
     )
 
     # 缓存命中时无需下载背景图，先查缓存再下载
-    if previous_services_data == svs_list and os.path.exists(
-        get_path("data", "imgs", "config"+group_id+".jpg")
-    ):
-        await session.finish(
-            MessageSegment.image("file:///" + images_path + "/config"+group_id+".jpg")
-        )
+    if previous_services_data == svs_list:
+        cached_bytes = _read_cached_image_bytes(cache_image_path)
+        if cached_bytes is not None:
+            await session.finish(
+                MessageSegment.image(bytes_to_base64_uri(cached_bytes))
+            )
+            return
 
-    if RANDOM_BG or not os.path.exists(get_path("data", "imgs", "bg.png")):
-        await get_random_pic("bg.png")
-
+    bg_image = None
+    sv_image = None
     try:
-        bg_image = Image.open(images_path + "/bg.png")
-    except UnidentifiedImageError:
-        bg_image = await get_random_pic(file_name="bg.png")
-        hoshino.logger.error("[WARNING] `bg.png`图片丢失，正在获取随机背景图片。")
+        if RANDOM_BG or not os.path.exists(bg_image_path):
+            bg_image = await get_random_pic("bg.png")
+        else:
+            try:
+                bg_image = Image.open(bg_image_path)
+                bg_image.load()
+            except (UnidentifiedImageError, OSError):
+                if bg_image is not None:
+                    bg_image.close()
+                    bg_image = None
+                hoshino.logger.error("[WARNING] `bg.png`图片丢失或损坏，正在获取随机背景图片。")
+                bg_image = await get_random_pic(file_name="bg.png")
 
-    write_json_data(
-        file_path=data_path + "/previous_services_data.json",
-        content={group_id: svs_list},
-    )
+        sv_image = await get_image_services(
+            image=bg_image,
+            group_id=group_id,
+            sv_list=svs_list,
+            width=base_w,
+            height=based_h,
+        )
+        image_bytes = image_to_jpeg_bytes(sv_image, quality=QUALITY)
+    finally:
+        if sv_image is not None:
+            sv_image.close()
+        if bg_image is not None and bg_image is not sv_image:
+            bg_image.close()
 
-    sv_image = await get_image_services(
-        image=bg_image,
-        group_id=group_id,
-        sv_list=svs_list,
-        width=base_w,
-        height=based_h,
-    )
-    sv_image.convert("RGB").save(images_path + "/config"+group_id+".jpg", quality=QUALITY)
-    await session.send(MessageSegment.image("file:///" + images_path + "/config"+group_id+".jpg"))
+    _write_file_atomic(cache_image_path, image_bytes)
+    try:
+        write_json_data(
+            file_path=previous_services_path,
+            content={group_id: svs_list},
+        )
+    except (OSError, ValueError):
+        try:
+            os.unlink(cache_image_path)
+        except OSError:
+            pass
+        hoshino.logger.warning(
+            f"[WARNING] 写入服务状态缓存失败，已清理图片缓存：{previous_services_path}"
+        )
+    except Exception:
+        try:
+            os.unlink(cache_image_path)
+        except OSError:
+            pass
+        raise
+
+    await session.send(MessageSegment.image(bytes_to_base64_uri(image_bytes)))
 
 
 @on_command(
